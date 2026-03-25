@@ -7,10 +7,10 @@ const DEFAULT_API_BASE_URLS = [
     'https://blockstream.info/api',
     'https://mempool.space/api',
 ];
-const ALGORITHM_VERSION = 'btc-confirmed-last-block-last-txid-extra-seed-sha256-sort-v2';
+const ALGORITHM_VERSION = 'btc-confirmed-last-block-last-tx-detail-draw-timestamp-extra-seed-sha256-sort-v3';
 const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 const MAX_PARTICIPANTS = 20000;
-const TABLE_PREVIEW_LIMIT = 200;
+const TABLE_PREVIEW_LIMIT = 50;
 const DEFAULT_API_TIMEOUT_SECONDS = 45;
 const DEFAULT_EXECUTION_TIMEOUT_SECONDS = 120;
 const BITCOIN_GENESIS_TIMESTAMP = 1231006505;
@@ -257,6 +257,10 @@ function httpCacheTtlSeconds(string $url): int
         return positiveIntEnv('BTC_IMMUTABLE_HTTP_CACHE_TTL_SECONDS', DEFAULT_IMMUTABLE_HTTP_CACHE_TTL_SECONDS);
     }
 
+    if (preg_match('#/tx/[0-9a-f]+$#i', $url) === 1) {
+        return positiveIntEnv('BTC_IMMUTABLE_HTTP_CACHE_TTL_SECONDS', DEFAULT_IMMUTABLE_HTTP_CACHE_TTL_SECONDS);
+    }
+
     return 0;
 }
 
@@ -303,6 +307,10 @@ function resolveLocalApiPath(string $url): string
 
     if (preg_match('#^(.+)/block/([^/]+)/txids$#', $path, $matches) === 1) {
         return $matches[1] . '/block/' . $matches[2] . '/txids.json';
+    }
+
+    if (preg_match('#^(.+)/tx/([^/]+)$#', $path, $matches) === 1) {
+        return $matches[1] . '/tx/' . $matches[2] . '.json';
     }
 
     if (preg_match('#^(.+)/block/([^/]+)$#', $path, $matches) === 1) {
@@ -621,6 +629,28 @@ function resolveSeedFromTimestamp(int $targetTimestamp): array
 
     $seedTxid = (string) end($txids);
     $txCount = count($txids);
+    $seedTransaction = fetchJson($apiBaseUrl . '/tx/' . rawurlencode($seedTxid));
+    if (!is_array($seedTransaction)) {
+        throw new RuntimeException('无法读取种子交易详情。');
+    }
+
+    $seedMaterialFields = [
+        'txid' => $seedTxid,
+        'version' => (int) ($seedTransaction['version'] ?? 0),
+        'locktime' => (int) ($seedTransaction['locktime'] ?? 0),
+        'size' => (int) ($seedTransaction['size'] ?? 0),
+        'weight' => (int) ($seedTransaction['weight'] ?? 0),
+        'fee' => (int) ($seedTransaction['fee'] ?? 0),
+        'block_hash' => (string) ($resolvedBlock['id'] ?? ''),
+        'block_height' => (int) ($resolvedBlock['height'] ?? 0),
+        'block_timestamp' => (int) ($resolvedBlock['timestamp'] ?? 0),
+        'draw_timestamp_utc' => $targetTimestamp,
+    ];
+    $seedMaterial = json_encode(
+        $seedMaterialFields,
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+    );
+    $seedMaterialHash = hash('sha256', $seedMaterial);
 
     return [
         'api_base_url' => $apiBaseUrl,
@@ -637,7 +667,14 @@ function resolveSeedFromTimestamp(int $targetTimestamp): array
         'block_tx_count' => $txCount,
         'seed_txid' => $seedTxid,
         'seed_tx_position' => $txCount - 1,
-        'seed_rule' => '选取 block.timestamp <= 开奖时间 的最后一个区块，并取该区块交易列表中的最后一个 txid 作为种子。',
+        'seed_tx_version' => $seedMaterialFields['version'],
+        'seed_tx_locktime' => $seedMaterialFields['locktime'],
+        'seed_tx_size' => $seedMaterialFields['size'],
+        'seed_tx_weight' => $seedMaterialFields['weight'],
+        'seed_tx_fee' => $seedMaterialFields['fee'],
+        'seed_material' => $seedMaterial,
+        'seed_material_hash' => $seedMaterialHash,
+        'seed_rule' => '先选取 block.timestamp <= 开奖时间 的最后一个区块，并取该区块交易列表中的最后一个 txid；再把该交易详情字段与 draw_timestamp_utc 一起编码后做 sha256，作为基础种子。',
     ];
 }
 
@@ -665,28 +702,44 @@ function buildRankingRows(int $participants, string $finalSeed): array
     return $rows;
 }
 
-function deriveEffectiveSeed(string $seedTxid, string $extraSeed): array
+function deriveEffectiveSeed(string $seedMaterialHash, string $extraSeed): array
 {
     if ($extraSeed === '') {
         return [
             'extra_seed' => '',
             'extra_seed_used' => false,
             'extra_seed_hash' => null,
-            'effective_seed' => $seedTxid,
-            'effective_seed_rule' => '未提供额外种子时，final_seed = seed_txid。',
+            'effective_seed' => $seedMaterialHash,
+            'effective_seed_rule' => '未提供额外种子时，final_seed = seed_material_hash。',
         ];
     }
 
     $extraSeedHash = hash('sha256', $extraSeed);
-    $effectiveSeed = hash('sha256', $seedTxid . ':' . $extraSeedHash);
+    $effectiveSeed = hash('sha256', $seedMaterialHash . ':' . $extraSeedHash);
 
     return [
         'extra_seed' => $extraSeed,
         'extra_seed_used' => true,
         'extra_seed_hash' => $extraSeedHash,
         'effective_seed' => $effectiveSeed,
-        'effective_seed_rule' => '提供额外种子时，先计算 extra_seed_hash = sha256(extra_seed)，再计算 final_seed = sha256(seed_txid . ":" . extra_seed_hash)。',
+        'effective_seed_rule' => '提供额外种子时，先计算 extra_seed_hash = sha256(extra_seed)，再计算 final_seed = sha256(seed_material_hash . ":" . extra_seed_hash)。',
     ];
+}
+
+function parseDrawTimeInput(string $drawTimeRaw, string $timezone): DateTimeImmutable
+{
+    $timezoneObject = new DateTimeZone($timezone);
+
+    foreach (['Y-m-d\TH:i:s', 'Y-m-d\TH:i'] as $format) {
+        $drawTime = DateTimeImmutable::createFromFormat($format, $drawTimeRaw, $timezoneObject);
+        $errors = DateTimeImmutable::getLastErrors();
+        $hasErrors = is_array($errors) && (($errors['warning_count'] ?? 0) > 0 || ($errors['error_count'] ?? 0) > 0);
+        if ($drawTime instanceof DateTimeImmutable && !$hasErrors) {
+            return $drawTime;
+        }
+    }
+
+    throw new InvalidInputException('开奖时间格式无效，请使用精确到秒的时间。');
 }
 
 function parseInput(): array
@@ -695,7 +748,7 @@ function parseInput(): array
 
     $defaultDrawTime = (new DateTimeImmutable('now', new DateTimeZone(DEFAULT_TIMEZONE)))
         ->modify('-2 hours')
-        ->format('Y-m-d\TH:i');
+        ->format('Y-m-d\TH:i:s');
 
     $input = [
         'submitted' => $submitted,
@@ -727,19 +780,7 @@ function parseInput(): array
         throw new InvalidInputException('时区无效，请选择有效时区。');
     }
 
-    $drawTime = DateTimeImmutable::createFromFormat(
-        'Y-m-d\TH:i',
-        $input['draw_time_raw'],
-        new DateTimeZone($input['timezone'])
-    );
-
-    $errors = DateTimeImmutable::getLastErrors();
-    if (
-        !$drawTime ||
-        ($errors !== false && (($errors['warning_count'] ?? 0) > 0 || ($errors['error_count'] ?? 0) > 0))
-    ) {
-        throw new InvalidInputException('开奖时间格式无效。');
-    }
+    $drawTime = parseDrawTimeInput($input['draw_time_raw'], $input['timezone']);
 
     $input['participants'] = $participants;
     $input['draw_local'] = $drawTime;
@@ -752,7 +793,7 @@ function parseInput(): array
 function calculateResult(array $input): array
 {
     $seed = resolveSeedFromTimestamp((int) $input['draw_timestamp_utc']);
-    $effectiveSeedData = deriveEffectiveSeed((string) $seed['seed_txid'], (string) $input['extra_seed']);
+    $effectiveSeedData = deriveEffectiveSeed((string) $seed['seed_material_hash'], (string) $input['extra_seed']);
     $rankingRows = buildRankingRows((int) $input['participants'], (string) $effectiveSeedData['effective_seed']);
     $ranking = array_map(
         static fn(array $row): int => (int) $row['participant'],
@@ -781,14 +822,14 @@ function calculateResult(array $input): array
 
     $phpSnippet = implode("\n", [
         '$participants = ' . (int) $input['participants'] . ';',
-        '$seedTxid = \'' . (string) $seed['seed_txid'] . '\';',
+        '$seedMaterialHash = \'' . (string) $seed['seed_material_hash'] . '\';',
         '$extraSeed = ' . var_export((string) $input['extra_seed'], true) . ';',
         '',
         'if ($extraSeed === \'\') {',
-        '    $finalSeed = $seedTxid;',
+        '    $finalSeed = $seedMaterialHash;',
         '} else {',
         '    $extraSeedHash = hash(\'sha256\', $extraSeed);',
-        '    $finalSeed = hash(\'sha256\', $seedTxid . \':\' . $extraSeedHash);',
+        '    $finalSeed = hash(\'sha256\', $seedMaterialHash . \':\' . $extraSeedHash);',
         '}',
         '',
         '$scores = [];',
@@ -834,7 +875,7 @@ function calculateResult(array $input): array
         'json_path' => './?' . $jsonQuery,
         'notes' => [
             '为保证可复现，程序不会调用浏览器随机数，也不会使用服务器 rand()/mt_rand()。',
-            '比特币单笔交易没有链上“确认时分秒”字段，因此这里将“开奖时间前最新交易”明确定义为：满足 block.timestamp <= 开奖时间 的最后一个区块中的最后一个 txid。',
+            '比特币单笔交易没有链上“确认到秒”的共识时间字段，因此这里先定位满足 block.timestamp <= 开奖时间 的最后一个区块中的最后一个 txid，再把该交易详情字段与开奖 UTC 秒级时间一起哈希。',
             '可选额外种子会公开参与计算；如果不公开该字符串，旁观者将无法独立复现结果。',
             '排序公式固定为 score(i) = sha256(final_seed . ":" . i)，再按 score 的字典序升序排列；若极小概率出现同分，则编号较小者在前。',
         ],
@@ -1459,8 +1500,8 @@ if ($wantsJson) {
                 <span class="eyebrow">BTC Mainnet · 可复现 · PHP 单文件</span>
                 <h1>用链上哈希当种子，生成可公开复算的抽奖排序</h1>
                 <p class="hero-copy">
-                    输入参与人数和开奖时间后，程序会在比特币主网上找到该时间点之前可确定的最新种子交易哈希，
-                    并与可选的额外种子字符串组合成最终有效种子，再按固定公式为参与编号 <code>1..N</code> 生成排序。页面会展示完整规则、区块来源、种子值、校验摘要和可机读 JSON，
+                    输入参与人数和开奖时间后，程序会在比特币主网上定位该时间点之前可确定的最新种子交易，
+                    再把交易详情和开奖 UTC 秒级时间组合成基础种子，并与可选的额外种子字符串生成最终有效种子，按固定公式为参与编号 <code>1..N</code> 生成排序。页面会展示完整规则、区块来源、种子值、校验摘要和可机读 JSON，
                     便于任何人独立复现。
                 </p>
                 <div class="badge-row">
@@ -1474,11 +1515,12 @@ if ($wantsJson) {
                 <h2>随机机制说明</h2>
                 <p>
                     为了确保不同人复算时得到完全一致的结果，这里把“开奖时间前最新一笔比特币交易”做了严格定义：
-                    先找出满足 <code>block.timestamp &lt;= 开奖时间</code> 的最后一个区块，再取该区块交易列表中的最后一个 <code>txid</code> 作为链上种子；如果填写了额外种子，再将两者组合成最终有效种子。
+                    先找出满足 <code>block.timestamp &lt;= 开奖时间</code> 的最后一个区块，再取该区块交易列表中的最后一个 <code>txid</code>；随后将该交易的 <code>txid/version/locktime/size/weight/fee</code>、所在区块信息和开奖 <code>UTC</code> 秒级时间一起编码并做 <code>sha256</code>，得到基础种子；如果填写了额外种子，再继续组合成最终有效种子。
                 </p>
                 <ul class="meta-list">
                     <li>链上数据源：<code><?= h(implode(' , ', apiBaseUrls())) ?></code></li>
-                    <li>额外种子规则：<code>final_seed = seed_txid</code> 或 <code>sha256(seed_txid . ":" . sha256(extra_seed))</code></li>
+                    <li>基础种子规则：<code>seed_material_hash = sha256(json_encode(seed_tx_fields + block_fields + draw_timestamp_utc))</code></li>
+                    <li>额外种子规则：<code>final_seed = seed_material_hash</code> 或 <code>sha256(seed_material_hash . ":" . sha256(extra_seed))</code></li>
                     <li>排序公式：<code>score(i) = sha256(final_seed . ":" . i)</code></li>
                     <li>排序方式：按 <code>score</code> 升序；若同分，编号小者在前</li>
                     <li>规则版本：<code><?= h(ALGORITHM_VERSION) ?></code></li>
@@ -1517,11 +1559,11 @@ if ($wantsJson) {
                             id="draw_time"
                             name="draw_time"
                             type="datetime-local"
-                            step="60"
+                            step="1"
                             required
                             value="<?= h($input['draw_time_raw'] ?? '') ?>"
                         >
-                        <div class="hint">建议填写已经过去的时间；未来时间在链上尚未最终确定时无法出结果。</div>
+                        <div class="hint">支持精确到秒；建议填写已经过去的时间，未来时间在链上尚未最终确定时无法出结果。</div>
                     </div>
 
                     <div class="field">
@@ -1533,7 +1575,7 @@ if ($wantsJson) {
                                 </option>
                             <?php endforeach; ?>
                         </select>
-                        <div class="hint">开奖时间会先换算为 UTC Unix 时间戳，再用于链上定位。</div>
+                        <div class="hint">开奖时间会先换算为 UTC Unix 时间戳（秒），再用于链上定位。</div>
                     </div>
                 </div>
 
@@ -1668,8 +1710,9 @@ if ($wantsJson) {
                             <ol>
                                 <li>将开奖时间 <code><?= h($result['input']['draw_time_local']) ?></code>（<?= h($result['input']['draw_timezone']) ?>）换算为 UTC Unix 时间戳 <code><?= h((string) $result['input']['draw_timestamp_utc']) ?></code>。</li>
                                 <li>使用 Blockstream Esplora 主网接口定位满足 <code>block.timestamp &lt;= <?= h((string) $result['input']['draw_timestamp_utc']) ?></code> 的最后一个区块，即高度 <code><?= h((string) $result['seed']['block_height']) ?></code>。</li>
-                                <li>取该区块交易列表中的最后一个 <code>txid</code> 作为链上种子：<code><?= h($result['seed']['seed_txid']) ?></code>。</li>
-                                <li>若额外种子为空，则 <code>final_seed = seed_txid</code>；若不为空，则先算 <code>extra_seed_hash = sha256(extra_seed)</code>，再算 <code>final_seed = sha256(seed_txid . ":" . extra_seed_hash)</code>。</li>
+                                <li>取该区块交易列表中的最后一个 <code>txid</code>：<code><?= h($result['seed']['seed_txid']) ?></code>。</li>
+                                <li>将该交易的 <code>txid/version/locktime/size/weight/fee</code>、区块信息以及开奖 <code>UTC</code> 秒级时间编码后做 <code>sha256</code>，得到 <code>seed_material_hash = <?= h($result['seed']['seed_material_hash']) ?></code>。</li>
+                                <li>若额外种子为空，则 <code>final_seed = seed_material_hash</code>；若不为空，则先算 <code>extra_seed_hash = sha256(extra_seed)</code>，再算 <code>final_seed = sha256(seed_material_hash . ":" . extra_seed_hash)</code>。</li>
                                 <li>本次额外种子为 <code><?= $result['seed']['extra_seed_used'] ? h($result['seed']['extra_seed']) : '(empty)' ?></code>，最终有效种子为 <code><?= h($result['seed']['effective_seed']) ?></code>。</li>
                                 <li>对每个参与编号 <code>i</code> 计算 <code>score(i) = sha256(final_seed . ":" . i)</code>。</li>
                                 <li>按 <code>score</code> 的字符串字典序从小到大排序，得到最终抽奖顺序。</li>
@@ -1770,8 +1813,8 @@ if ($wantsJson) {
                     </div>
                     <p class="empty-copy">
                         比特币交易本身并没有一个全网统一、可直接查询的“确认到秒”的独立时间字段，
-                        但区块有明确的链上时间和交易顺序。因此本程序选择“满足时间条件的最后一个区块中的最后一个 txid”作为公开种子，
-                        这样任何人都能用同一套定义得到同一个答案。
+                        但区块有明确的链上时间和交易顺序。因此本程序先定位“满足时间条件的最后一个区块中的最后一个 txid”，
+                        再把该交易详情和开奖 UTC 秒级时间一起哈希，既保留链上可复核性，也让同一区块内不同秒数得到不同结果。
                     </p>
                 </article>
             </section>

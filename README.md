@@ -76,12 +76,13 @@ php -S 0.0.0.0:8000
 
 ## 可复现规则
 
-1. 把开奖时间按所选时区换算成 UTC Unix 时间戳。
+1. 把开奖时间按所选时区换算成 UTC Unix 时间戳，精确到秒。
 2. 找到满足 `block.timestamp <= 开奖时间` 的最后一个区块。
-3. 取该区块交易列表中的最后一个 `txid` 作为链上种子。
-4. 如果额外种子为空，则 `final_seed = seed_txid`；如果不为空，则先计算 `extra_seed_hash = sha256(extra_seed)`，再计算 `final_seed = sha256(seed_txid . ":" . extra_seed_hash)`。
-5. 对每个参与编号 `i` 计算 `score(i) = sha256(final_seed . ":" . i)`。
-6. 按 `score` 升序排列，得到最终编号顺序。
+3. 取该区块交易列表中的最后一个 `txid`，并读取这笔交易的 `txid/version/locktime/size/weight/fee`。
+4. 将交易字段、区块字段和 `draw_timestamp_utc` 做稳定编码，计算 `seed_material_hash = sha256(json_encode(...))`。
+5. 如果额外种子为空，则 `final_seed = seed_material_hash`；如果不为空，则先计算 `extra_seed_hash = sha256(extra_seed)`，再计算 `final_seed = sha256(seed_material_hash . ":" . extra_seed_hash)`。
+6. 对每个参与编号 `i` 计算 `score(i) = sha256(final_seed . ":" . i)`。
+7. 按 `score` 升序排列，得到最终编号顺序。
 
 ## 文件
 
